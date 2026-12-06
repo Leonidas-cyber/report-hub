@@ -79,22 +79,46 @@ export type Database = {
           created_at: string
           endpoint: string
           id: string
+          is_active: boolean
           keys_auth: string
           keys_p256dh: string
+          last_report_month: string | null
+          last_report_updated_at: string | null
+          last_report_year: number | null
+          subscriber_name: string | null
+          subscriber_name_norm: string | null
+          updated_at: string
+          user_email: string | null
         }
         Insert: {
           created_at?: string
           endpoint: string
           id?: string
+          is_active?: boolean
           keys_auth: string
           keys_p256dh: string
+          last_report_month?: string | null
+          last_report_updated_at?: string | null
+          last_report_year?: number | null
+          subscriber_name?: string | null
+          subscriber_name_norm?: string | null
+          updated_at?: string
+          user_email?: string | null
         }
         Update: {
           created_at?: string
           endpoint?: string
           id?: string
+          is_active?: boolean
           keys_auth?: string
           keys_p256dh?: string
+          last_report_month?: string | null
+          last_report_updated_at?: string | null
+          last_report_year?: number | null
+          subscriber_name?: string | null
+          subscriber_name_norm?: string | null
+          updated_at?: string
+          user_email?: string | null
         }
         Relationships: []
       }
@@ -180,7 +204,38 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      clear_all_service_reports: { Args: Record<PropertyKey, never>; Returns: undefined }
+      is_admin_email: { Args: { p_email: string }; Returns: boolean }
+      is_super_admin: { Args: { p_uid?: string }; Returns: boolean }
+      list_admin_accounts: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          user_id: string
+          full_name: string | null
+          avatar_url: string | null
+          role: string
+          email: string
+          created_at: string
+          last_sign_in_at: string | null
+        }[]
+      }
+      upsert_push_subscription: {
+        Args: { p_endpoint: string; p_p256dh: string; p_auth: string; p_name?: string }
+        Returns: undefined
+      }
+      set_push_subscription_active: {
+        Args: { p_endpoint: string; p_active: boolean }
+        Returns: undefined
+      }
+      get_push_subscription_active: { Args: { p_endpoint: string }; Returns: boolean }
+      mark_push_subscription_reported: {
+        Args: { p_endpoint: string; p_month: string; p_year: number; p_name?: string }
+        Returns: undefined
+      }
+      set_admin_role: {
+        Args: { target_user_id: string; new_role: string }
+        Returns: undefined
+      }
     }
     Enums: {
       report_status: "pending" | "reviewed" | "edited"

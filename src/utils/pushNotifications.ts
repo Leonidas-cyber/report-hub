@@ -140,12 +140,31 @@ const urlBase64ToUint8Array = (base64String: string): Uint8Array => {
   return Uint8Array.from([...rawData].map((char) => char.charCodeAt(0)));
 };
 
+const SW_READY_TIMEOUT_MS = 8000;
+
 async function getOrRegisterServiceWorker(): Promise<ServiceWorkerRegistration> {
   let registration = await navigator.serviceWorker.getRegistration();
   if (!registration) {
     registration = await navigator.serviceWorker.register('/sw.js');
   }
-  await navigator.serviceWorker.ready;
+
+  // `ready` puede no resolverse nunca (navegadores embebidos, SW que no activa).
+  // Sin timeout, todo lo que lo espere se queda colgado.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Service worker no estuvo listo a tiempo')),
+          SW_READY_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
   return registration;
 }
 
@@ -185,39 +204,17 @@ export const subscribeToPushNotifications = async (name = 'Usuario'): Promise<bo
       return false;
     }
 
-    const userEmail = await getSafeCurrentUserEmail();
-
-    const payload: any = {
-      endpoint: subscriptionData.endpoint,
-      keys_p256dh: subscriptionData.keys.p256dh,
-      keys_auth: subscriptionData.keys.auth,
-      subscriber_name: name,
-      subscriber_name_norm: name.trim().toLowerCase(),
-      is_active: true,
-      updated_at: new Date().toISOString(),
-    };
-    if (userEmail) payload.user_email = userEmail;
-
-    const { error } = await supabase.from('push_subscriptions').upsert(payload, {
-      onConflict: 'endpoint',
+    const { error } = await supabase.rpc('upsert_push_subscription', {
+      p_endpoint: subscriptionData.endpoint,
+      p_p256dh: subscriptionData.keys.p256dh,
+      p_auth: subscriptionData.keys.auth,
+      p_name: name.trim() || undefined,
     });
 
     if (error) {
-      // fallback minimal schema
-      const { error: fallbackError } = await supabase.from('push_subscriptions').upsert(
-        {
-          endpoint: subscriptionData.endpoint,
-          keys_p256dh: subscriptionData.keys.p256dh,
-          keys_auth: subscriptionData.keys.auth,
-        },
-        { onConflict: 'endpoint' },
-      );
-
-      if (fallbackError) {
-        console.error('Failed to save subscription:', fallbackError);
-        alert('Error al guardar suscripción');
-        return false;
-      }
+      console.error('Failed to save subscription:', error);
+      alert('Error al guardar suscripción');
+      return false;
     }
 
     currentSubscription = {
@@ -248,14 +245,13 @@ export const unsubscribeFromPushNotifications = async (): Promise<boolean> => {
 
       await subscription.unsubscribe();
 
-      const { error } = await supabase
-        .from('push_subscriptions')
-        .update({ is_active: false, updated_at: new Date().toISOString() } as any)
-        .eq('endpoint', endpoint);
+      const { error } = await supabase.rpc('set_push_subscription_active', {
+        p_endpoint: endpoint,
+        p_active: false,
+      });
 
       if (error) {
-        // older schema fallback
-        await supabase.from('push_subscriptions').delete().eq('endpoint', endpoint);
+        console.warn('Could not mark subscription inactive:', error.message);
       }
     }
 
@@ -278,25 +274,12 @@ export const getCurrentSubscriptionStatus = async (): Promise<boolean> => {
     // Sin suscripción en el navegador => no habilitadas.
     if (!subscription) return false;
 
-    // Si existe en navegador, intentamos validar en DB.
-    const { data, error } = await supabase
-      .from('push_subscriptions')
-      .select('is_active')
-      .eq('endpoint', subscription.endpoint)
-      .maybeSingle();
+    // Si existe en navegador, validamos en BD (is_active).
+    const { data, error } = await supabase.rpc('get_push_subscription_active', {
+      p_endpoint: subscription.endpoint,
+    });
 
-    if (!error && data) {
-      return (data as any).is_active ?? true;
-    }
-
-    // fallback when `is_active` doesn't exist
-    const { data: fallbackData, error: fallbackError } = await supabase
-      .from('push_subscriptions')
-      .select('endpoint')
-      .eq('endpoint', subscription.endpoint)
-      .maybeSingle();
-
-    if (!fallbackError && !!fallbackData) return true;
+    if (!error && typeof data === 'boolean') return data;
 
     // Failsafe: si el navegador sí está suscrito, no mostrar "activar" por falsos negativos temporales.
     return true;
@@ -353,158 +336,69 @@ export const markCurrentSubscriptionAsReported = async (
   try {
     const userEmail = await getSafeCurrentUserEmail();
     const monthNorm = normalizeMonth(month);
-    const fullNameNorm = (fullName || '').trim().toLowerCase();
 
-    const endpointSet = new Set<string>();
+    const cacheLocal = () => {
+      if (!userEmail) return;
+      try {
+        localStorage.setItem(submittedCacheKey(userEmail, monthNorm, year), '1');
+      } catch {
+        // ignore storage errors
+      }
+    };
 
-    if (currentSubscription?.endpoint) {
-      endpointSet.add(currentSubscription.endpoint);
-    }
+    // Solo se marca la suscripción de ESTE navegador (por endpoint). Antes también se buscaban
+    // suscripciones por nombre y se marcaban las de otras personas con el mismo nombre.
+    let endpoint: string | null = currentSubscription?.endpoint ?? null;
+    let p256dh: string | null = currentSubscription?.keys.p256dh ?? null;
+    let auth: string | null = currentSubscription?.keys.auth ?? null;
 
-    // Always try to read current browser subscription, even if app was reloaded
     try {
       if ('serviceWorker' in navigator) {
         const registration = await getOrRegisterServiceWorker();
         const swSub = await registration.pushManager.getSubscription();
         const swJson = swSub?.toJSON();
         if (swSub?.endpoint) {
-          endpointSet.add(swSub.endpoint);
-          if (swJson?.keys?.p256dh && swJson?.keys?.auth) {
-            currentSubscription = {
-              endpoint: swSub.endpoint,
-              keys: {
-                p256dh: swJson.keys.p256dh,
-                auth: swJson.keys.auth,
-              },
-            };
-          }
+          endpoint = swSub.endpoint;
+          p256dh = swJson?.keys?.p256dh ?? p256dh;
+          auth = swJson?.keys?.auth ?? auth;
         }
       }
     } catch (err) {
       console.warn('Could not read SW subscription while marking report:', err);
     }
 
-    // Collect candidate rows by user_email / endpoint / (optional) full name
-    const mapByEndpoint = new Map<string, any>();
-
-    if (userEmail) {
-      const { data, error } = await supabase
-        .from('push_subscriptions')
-        .select('*')
-        .eq('user_email', userEmail);
-
-      if (error) {
-        console.warn('Could not read subscriptions by user_email:', error.message);
-      }
-
-      (data ?? []).forEach((row: any) => {
-        if (row?.endpoint) mapByEndpoint.set(row.endpoint, row);
-      });
-    }
-
-    if (endpointSet.size > 0) {
-      const endpoints = [...endpointSet];
-      const { data, error } = await supabase
-        .from('push_subscriptions')
-        .select('*')
-        .in('endpoint', endpoints);
-
-      if (error) {
-        console.warn('Could not read subscriptions by endpoint:', error.message);
-      }
-
-      (data ?? []).forEach((row: any) => {
-        if (row?.endpoint) mapByEndpoint.set(row.endpoint, row);
-      });
-    }
-
-    // Last fallback for unauthenticated users: match by normalized name (if provided)
-    if (!userEmail && fullNameNorm) {
-      const { data, error } = await supabase
-        .from('push_subscriptions')
-        .select('*')
-        .eq('subscriber_name_norm', fullNameNorm)
-        .limit(10);
-
-      if (error) {
-        console.warn('Could not read subscriptions by subscriber_name_norm:', error.message);
-      }
-
-      (data ?? []).forEach((row: any) => {
-        if (row?.endpoint) mapByEndpoint.set(row.endpoint, row);
-      });
-    }
-
-    let subscriptions = [...mapByEndpoint.values()];
-
-    // If still none but we do have the current endpoint, create a synthetic row for upsert
-    if (!subscriptions.length && currentSubscription?.endpoint) {
-      subscriptions = [
-        {
-          endpoint: currentSubscription.endpoint,
-          keys_p256dh: currentSubscription.keys.p256dh,
-          keys_auth: currentSubscription.keys.auth,
-        },
-      ];
-    }
-
-    if (!subscriptions.length) {
-      // Keep local cache so reminder disappears for this browser
-      if (userEmail) {
-        try {
-          localStorage.setItem(submittedCacheKey(userEmail, monthNorm, year), '1');
-        } catch {
-          // ignore storage errors
-        }
-      }
+    if (!endpoint) {
+      // Este navegador no tiene notificaciones activadas: nada que marcar en BD.
+      cacheLocal();
       return true;
     }
 
-    const now = new Date().toISOString();
-
-    for (const sub of subscriptions) {
-      const displayName = (fullName || sub.subscriber_name || 'Usuario').trim();
-      const p256dh = sub.keys_p256dh ?? currentSubscription?.keys?.p256dh;
-      const auth = sub.keys_auth ?? currentSubscription?.keys?.auth;
-
-      if (!sub.endpoint || !p256dh || !auth) {
-        console.warn('Skipping mark-as-reported due to incomplete subscription row', sub?.endpoint);
-        continue;
-      }
-
-      const payload: any = {
-        endpoint: sub.endpoint,
-        keys_p256dh: p256dh,
-        keys_auth: auth,
-        subscriber_name: displayName,
-        subscriber_name_norm: displayName.toLowerCase(),
-        last_report_month: monthNorm,
-        last_report_year: year,
-        is_active: true,
-        updated_at: now,
-        last_report_updated_at: now,
-      };
-
-      if (userEmail || sub.user_email) payload.user_email = userEmail || sub.user_email;
-
-      const { error: upsertError } = await supabase
-        .from('push_subscriptions')
-        .upsert(payload, { onConflict: 'endpoint' });
-
+    // Asegura que la fila exista (p. ej. si el navegador está suscrito pero la BD no lo sabe)
+    if (p256dh && auth) {
+      const { error: upsertError } = await supabase.rpc('upsert_push_subscription', {
+        p_endpoint: endpoint,
+        p_p256dh: p256dh,
+        p_auth: auth,
+        p_name: (fullName || '').trim() || undefined,
+      });
       if (upsertError) {
-        console.error('Failed to upsert mark-as-reported row:', upsertError);
-        return false;
+        console.warn('Could not upsert subscription while marking report:', upsertError.message);
       }
     }
 
-    if (userEmail) {
-      try {
-        localStorage.setItem(submittedCacheKey(userEmail, monthNorm, year), '1');
-      } catch {
-        // ignore storage errors
-      }
+    const { error } = await supabase.rpc('mark_push_subscription_reported', {
+      p_endpoint: endpoint,
+      p_month: monthNorm,
+      p_year: year,
+      p_name: (fullName || '').trim() || undefined,
+    });
+
+    if (error) {
+      console.error('Failed to mark subscription as reported:', error);
+      return false;
     }
 
+    cacheLocal();
     return true;
   } catch (error) {
     console.error('Error marking subscription as reported:', error);

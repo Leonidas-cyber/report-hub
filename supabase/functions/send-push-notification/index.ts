@@ -78,17 +78,41 @@ Deno.serve(async (req) => {
       vapidPrivateKey,
     );
 
-    // For broadcast mode, require auth header presence
-    if (!testMode) {
-      const authHeader = req.headers.get('authorization');
-      if (!authHeader) {
-        return new Response(
-          JSON.stringify({ error: 'Unauthorized' }),
-          {
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            status: 401,
-          },
-        );
+    const jsonResponse = (payload: unknown, status: number) =>
+      new Response(JSON.stringify(payload), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        status,
+      });
+
+    if (testMode) {
+      // El modo prueba SOLO puede apuntar a una suscripción concreta (el endpoint es secreto
+      // y solo lo conoce ese navegador). Antes, sin endpoint, enviaba a TODAS las suscripciones.
+      if (!testEndpoint) {
+        return jsonResponse({ error: 'testMode requires an endpoint' }, 400);
+      }
+    } else {
+      // Broadcast: solo administradores. Un header Authorization cualquiera (incluida la anon key
+      // pública) NO basta: se valida el JWT y que el usuario exista en admin_profiles.
+      const authHeader = req.headers.get('authorization') || '';
+      const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (!token) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+
+      const { data: userData, error: userError } = await supabase.auth.getUser(token);
+      const userId = userData?.user?.id;
+      if (userError || !userId) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+
+      const { data: adminRow, error: adminError } = await supabase
+        .from('admin_profiles')
+        .select('user_id')
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (adminError || !adminRow) {
+        return jsonResponse({ error: 'Forbidden' }, 403);
       }
     }
 
@@ -97,6 +121,10 @@ Deno.serve(async (req) => {
 
     if (testMode && testEndpoint) {
       query = query.eq('endpoint', testEndpoint);
+    }
+    // En broadcast, no enviar a dispositivos dados de baja
+    if (!testMode) {
+      query = query.neq('is_active', false);
     }
 
     const { data: subscriptions, error: subscriptionsError } = await query;

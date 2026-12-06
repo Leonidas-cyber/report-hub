@@ -7,7 +7,7 @@ interface ProtectedRouteProps {
   children: ReactNode;
 }
 
-const withTimeout = async <T,>(promise: Promise<T>, ms = 7000): Promise<T> => {
+const withTimeout = async <T,>(promise: PromiseLike<T>, ms = 7000): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -49,9 +49,8 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
       }
 
       try {
-        // Cast a any para evitar fricción de tipos hasta regenerar types.ts
         const { data, error } = await withTimeout(
-          (supabase as any).rpc('is_admin_email', {
+          supabase.rpc('is_admin_email', {
             p_email: user.email,
           }),
         );

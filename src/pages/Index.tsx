@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -45,6 +46,59 @@ type ReportDraft = {
   notes: string;
 };
 
+// localStorage puede lanzar excepciones (modo privado, cuota llena, datos bloqueados).
+// Nunca debe romper el envío ni la pantalla.
+const safeStorage = {
+  get(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // ignorar
+    }
+  },
+  remove(key: string) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignorar
+    }
+  },
+};
+
+// Entero >= 0 que cabe en una columna INTEGER de Postgres. Vacío => null.
+const parseCount = (value: string): number | null | 'invalid' => {
+  if (value.trim() === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 100000) return 'invalid';
+  return n;
+};
+
+const getSubmitErrorMessage = (error: unknown): string => {
+  const e = error as { code?: string; message?: string } | null;
+  const msg = (e?.message || '').toLowerCase();
+
+  if (e?.code === '23503') {
+    return 'El capitán de servicio seleccionado ya no existe. Vuelve a elegirlo e inténtalo de nuevo.';
+  }
+  if (e?.code === '42501') {
+    return 'No hay permiso para enviar el informe en este momento. Avisa a un administrador.';
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Sin conexión a internet. Tu informe sigue en el formulario; inténtalo de nuevo al reconectarte.';
+  }
+  if (msg.includes('failed to fetch') || msg.includes('network') || msg.includes('load failed')) {
+    return 'No se pudo conectar con el servidor. Revisa tu internet e inténtalo de nuevo.';
+  }
+  return 'No se pudo enviar el informe. Intenta de nuevo; tus datos siguen en el formulario.';
+};
+
 const Index = () => {
   // Reports are always for the PREVIOUS month
   const reportMonth = getPreviousMonth();
@@ -63,8 +117,9 @@ const Index = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
   const [showReminder, setShowReminder] = useState(true);
-  const [easyMode, setEasyMode] = useState<boolean>(() => localStorage.getItem(EASY_MODE_KEY) === '1');
+  const [easyMode, setEasyMode] = useState<boolean>(() => safeStorage.get(EASY_MODE_KEY) === '1');
   const [draftReady, setDraftReady] = useState(false);
+  const submitLock = useRef(false);
 
   const showHoursField = role === 'precursor_auxiliar' || role === 'precursor_regular';
   const showBibleCoursesField = Boolean(role);
@@ -93,14 +148,14 @@ const Index = () => {
 
   useEffect(() => {
     document.body.classList.toggle('easy-mode', easyMode);
-    localStorage.setItem(EASY_MODE_KEY, easyMode ? '1' : '0');
+    safeStorage.set(EASY_MODE_KEY, easyMode ? '1' : '0');
   }, [easyMode]);
 
   useEffect(() => {
     let mounted = true;
 
     const localStorageKey = `report_submitted_${reportMonth}_${reportYear}`;
-    const submittedLocally = localStorage.getItem(localStorageKey) === '1';
+    const submittedLocally = safeStorage.get(localStorageKey) === '1';
 
     if (submittedLocally) {
       setShowReminder(false);
@@ -133,7 +188,7 @@ const Index = () => {
 
   // Cargar borrador guardado del mes actual
   useEffect(() => {
-    const raw = localStorage.getItem(draftKey);
+    const raw = safeStorage.get(draftKey);
 
     if (!raw) {
       setDraftReady(true);
@@ -154,11 +209,20 @@ const Index = () => {
       if (typeof draft.notes === 'string') setNotes(draft.notes);
     } catch (error) {
       console.warn('No se pudo cargar borrador local:', error);
-      localStorage.removeItem(draftKey);
+      safeStorage.remove(draftKey);
     } finally {
       setDraftReady(true);
     }
   }, [draftKey]);
+
+  // Si el borrador guardado apunta a un capitán que ya no existe (borrado o recreado por un admin),
+  // el insert fallaba por llave foránea. Se limpia para que la persona lo vuelva a elegir.
+  useEffect(() => {
+    if (loadingSuperintendents || !draftReady || !superintendentId) return;
+    if (superintendents.length > 0 && !superintendents.some((s) => s.id === superintendentId)) {
+      setSuperintendentId('');
+    }
+  }, [loadingSuperintendents, draftReady, superintendents, superintendentId]);
 
   // Guardado automático del borrador
   useEffect(() => {
@@ -175,7 +239,7 @@ const Index = () => {
     ].some((v) => `${v ?? ''}`.trim() !== '');
 
     if (!hasAnyValue) {
-      localStorage.removeItem(draftKey);
+      safeStorage.remove(draftKey);
       return;
     }
 
@@ -189,7 +253,7 @@ const Index = () => {
       notes,
     };
 
-    localStorage.setItem(draftKey, JSON.stringify(draft));
+    safeStorage.set(draftKey, JSON.stringify(draft));
   }, [
     draftReady,
     draftKey,
@@ -210,14 +274,28 @@ const Index = () => {
     if (participated === '') return;
     if (!superintendentId) return;
 
+    // Evita envíos dobles (doble toque, reintentos mientras la red está lenta)
+    if (submitLock.current) return;
+
+    const hoursValue = showHoursField ? parseCount(hours) : null;
+    const coursesValue = parseCount(bibleCourses);
+    if (hoursValue === 'invalid' || coursesValue === 'invalid') {
+      toast.error('Horas y cursos bíblicos deben ser números enteros, 0 o mayores.');
+      return;
+    }
+
+    submitLock.current = true;
     setIsSubmitting(true);
 
+    const submittedName = fullName.trim();
+
+    // 1) Guardar el informe. Solo esto decide si el envío fue exitoso.
     try {
       const { error } = await supabase.from('service_reports').insert({
-        full_name: fullName.trim(),
+        full_name: submittedName,
         role: role as RoleType,
-        hours: hours ? parseInt(hours) : null,
-        bible_courses: bibleCourses ? parseInt(bibleCourses) : null,
+        hours: hoursValue,
+        bible_courses: coursesValue,
         participated: participated === 'yes',
         superintendent_id: superintendentId,
         notes: notes.trim(),
@@ -226,28 +304,40 @@ const Index = () => {
       });
 
       if (error) throw error;
-
-      await markCurrentSubscriptionAsReported(reportMonth, reportYear, fullName.trim());
-      localStorage.setItem(`report_submitted_${reportMonth}_${reportYear}`, '1');
-      localStorage.removeItem(draftKey);
-      setShowReminder(false);
-
-      // Show success modal
-      setShowSuccess(true);
-
-      // Reset form
-      setFullName('');
-      setRole('');
-      setHours('');
-      setBibleCourses('');
-      setParticipated('');
-      setSuperintendentId('');
-      setNotes('');
     } catch (error) {
       console.error('Error submitting report:', error);
-    } finally {
+      if ((error as { code?: string } | null)?.code === '23503') {
+        setSuperintendentId('');
+      }
+      toast.error(getSubmitErrorMessage(error));
+      submitLock.current = false;
       setIsSubmitting(false);
+      return;
     }
+
+    // 2) El informe ya está guardado: confirmar al usuario de inmediato.
+    safeStorage.set(`report_submitted_${reportMonth}_${reportYear}`, '1');
+    safeStorage.remove(draftKey);
+    setShowReminder(false);
+    setShowSuccess(true);
+
+    setFullName('');
+    setRole('');
+    setHours('');
+    setBibleCourses('');
+    setParticipated('');
+    setSuperintendentId('');
+    setNotes('');
+
+    submitLock.current = false;
+    setIsSubmitting(false);
+
+    // 3) Marcar la suscripción push como "ya reportó" en segundo plano.
+    // Si esto tarda o falla NO debe afectar el envío (antes dejaba el botón en "Enviando..."
+    // y sin confirmación aunque el informe sí se había guardado, lo que provocaba duplicados).
+    void markCurrentSubscriptionAsReported(reportMonth, reportYear, submittedName).catch((err) => {
+      console.warn('No se pudo marcar la suscripción como reportada:', err);
+    });
   };
 
   const labelClass = easyMode ? 'text-lg' : 'text-base';

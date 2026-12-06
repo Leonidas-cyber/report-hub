@@ -16,7 +16,7 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const withTimeout = async <T,>(promise: Promise<T>, ms = 7000): Promise<T> => {
+const withTimeout = async <T,>(promise: PromiseLike<T>, ms = 7000): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -72,7 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Fallback por función SQL (cuando falta/está desactualizado admin_profiles)
         const { data: isSa, error: saError } = await withTimeout(
-          supabase.rpc('is_super_admin', { target_user_id: currentUser.id }),
+          supabase.rpc('is_super_admin', { p_uid: currentUser.id }),
           timeoutMs,
         );
 
